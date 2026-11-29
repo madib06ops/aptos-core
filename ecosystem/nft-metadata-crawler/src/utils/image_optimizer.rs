@@ -4,6 +4,7 @@
 use crate::{
     get_uri_metadata,
     utils::{
+        capped_body::{read_body_with_cap, CappedBodyError},
         constants::{MAX_IMAGE_REQUEST_RETRY_SECONDS, MAX_RETRY_TIME_SECONDS},
         counters::{
             FAILED_TO_OPTIMIZE_IMAGE_COUNT, OPTIMIZE_IMAGE_INVOCATION_COUNT,
@@ -13,7 +14,7 @@ use crate::{
 };
 use anyhow::Context;
 use backoff::{future::retry, ExponentialBackoff};
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use image::{
     imageops::{resize, FilterType},
     DynamicImage, GenericImageView, ImageBuffer, ImageFormat, ImageOutputFormat,
@@ -67,20 +68,19 @@ impl ImageOptimizer {
                 // The size check above uses the HEAD Content-Length, which the
                 // origin controls and can omit or understate. Cap the body as it
                 // streams so the GET can't exceed max_file_size_bytes.
-                let mut img_bytes = Vec::new();
-                let mut stream = response.bytes_stream();
-                while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.context("Failed to load image bytes")?;
-                    if img_bytes.len() + chunk.len() > max_file_size_bytes as usize {
+                let img_bytes = read_body_with_cap(response.bytes_stream(), max_file_size_bytes)
+                    .await
+                    .map_err(|e| match e {
                         // The outer retry match arm records the failure metric, so
                         // don't increment here or a single oversize body counts twice.
-                        return Err(backoff::Error::permanent(anyhow::anyhow!(
+                        CappedBodyError::Exceeded => backoff::Error::permanent(anyhow::anyhow!(
                             "Image optimizer received file exceeding {} bytes, skipping",
                             max_file_size_bytes
-                        )));
-                    }
-                    img_bytes.extend_from_slice(&chunk);
-                }
+                        )),
+                        CappedBodyError::Stream(e) => backoff::Error::transient(
+                            anyhow::Error::new(e).context("Failed to load image bytes"),
+                        ),
+                    })?;
 
                 let format =
                     image::guess_format(&img_bytes).context("Failed to guess image format")?;
